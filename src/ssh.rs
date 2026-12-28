@@ -177,7 +177,7 @@ impl Ssh {
         let cmd = format!(
             "mkdir -p $HOME/.tokiorush && \
 printf '#!/bin/bash\\nsleep {secs}\\necho \"smoke {secs}s done\"\\n' > {script} && \
-sbatch --partition=defq --time=0-00:06:00 --cpus-per-task=1 --job-name={name} \
+sbatch --time=0-00:06:00 --cpus-per-task=1 --job-name={name} \
 --output=$HOME/.tokiorush/%x-%j.out --chdir=$HOME/.tokiorush {script}"
         );
         let (code, out) = self.exec_timeout(25, &cmd).await?;

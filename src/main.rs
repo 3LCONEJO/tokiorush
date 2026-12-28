@@ -1,7 +1,6 @@
 // tokiorush — dashboard de jobs SLURM vía SSH (russh + tokio + ratatui).
 //
-// Uso: tokiorush [usuario@host[:puerto]] [ruta-clave]
-// Por defecto: jsuazo@fenix.lavis.unam.mx con ~/.ssh/id_ed25519
+// Uso: tokiorush <usuario@host[:puerto]> [ruta-clave]
 mod ssh;
 mod ui;
 
@@ -22,13 +21,34 @@ use ui::{App, draw};
 
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
 const POLL_MS: u64 = 150;
-const DEFAULT_TARGET: &str = "jsuazo@fenix.lavis.unam.mx";
 const DEFAULT_KEY: &str = "~/.ssh/id_ed25519";
+
+const USAGE: &str = "\
+tokiorush — dashboard de jobs SLURM vía SSH (russh + tokio + ratatui)
+
+uso: tokiorush <usuario@host[:puerto]> [ruta-clave]
+
+  <usuario@host[:puerto]>  destino SSH del cluster SLURM (obligatorio)
+  [ruta-clave]             clave privada a usar (default: ~/.ssh/id_ed25519)
+
+ejemplos:
+  tokiorush alice@mi-cluster.universidad.edu
+  tokiorush bob@hpc.example.org:2222 ~/.ssh/id_rsa
+";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let target = args.first().cloned().unwrap_or_else(|| DEFAULT_TARGET.into());
+    if args.is_empty() {
+        eprint!("{USAGE}");
+        std::process::exit(2);
+    }
+    if args[0] == "-h" || args[0] == "--help" {
+        print!("{USAGE}");
+        std::process::exit(0);
+    }
+
+    let target = &args[0];
     let key = args.get(1).cloned().unwrap_or_else(|| DEFAULT_KEY.into());
 
     let cfg = parse_target(&target).with_context(|| format!("target '{target}'"))?;

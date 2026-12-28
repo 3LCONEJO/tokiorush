@@ -1,1 +1,4 @@
 /target
+# artefactos del smoke test inicial (contienen la dirección del cluster de pruebas)
+/PROCESS.md
+/smoke_test.sh
