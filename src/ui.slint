@@ -1,0 +1,480 @@
+// tokiorush v0.2 — dashboard SLURM con GUI (Slint).
+//
+// Diseño: cabecera con estado (VPN/SSH/contadores), barra lateral de
+// conexión (VPN openfortivpn + cluster) y área principal con pestañas
+// Jobs / Particiones.
+//
+// API Slint 1.19: Label→Text, PasswordEdit→LineEdit(input-type), TabWidget
+// builtin con hijos Tab, overflow: TextOverflow.elide, wrap: TextWrap.*.
+
+import {
+    Button,
+    CheckBox,
+    HorizontalBox,
+    LineEdit,
+    ListView,
+    TabWidget,
+    VerticalBox,
+} from "std-widgets.slint";
+
+export struct JobItem {
+    id: string,
+    state: string,
+    time: string,
+    partition: string,
+    name: string,
+    user: string,
+    nodes: string,
+    nodelist: string,
+    reason: string,
+}
+
+export struct PartItem {
+    partition: string,
+    avail: string,
+    timelimit: string,
+    nodes: string,
+    state: string,
+    nodelist: string,
+}
+
+export component AppWindow inherits Window {
+    title: "tokiorush — dashboard SLURM";
+    preferred-width: 1220px;
+    preferred-height: 800px;
+    background: #14141b;
+
+    // ------------------------------------------------ propiedades (Rust → UI)
+    in property <string> vpn-status-text: "desconectada";
+    in property <bool> vpn-on: false;
+    in property <string> vpn-log: "";
+    in property <bool> ssh-on: false;
+    in property <string> ssh-status-text: "sin conectar";
+    in property <int> n-jobs: 0;
+    in property <int> n-running: 0;
+    in property <int> n-pending: 0;
+    in property <string> info-text: "listo";
+    in property <string> age-text: "";
+    in property <int> selected-index: -1;
+    in property <bool> has-selection: false;
+    in property <[JobItem]> jobs: [];
+    in property <[PartItem]> parts: [];
+
+    // ------------------------------------------------ propiedades (UI → Rust)
+    in-out property <string> address-input: "";
+    in-out property <string> key-input: "";
+    in-out property <string> vpn-pass: "";
+    in-out property <string> filter-input: "";
+    in-out property <bool> auto-on: true;
+    in-out property <bool> mine-on: false;
+
+    // ------------------------------------------------------------- callbacks
+    callback connect-vpn(string);
+    callback disconnect-vpn();
+    callback connect-cluster(string, string);
+    callback refresh-now();
+    callback submit-smoke();
+    callback cancel-job(int);
+    callback row-clicked(int);
+
+    VerticalBox {
+        spacing: 0px;
+
+        // ======================================================= cabecera ===
+        Rectangle {
+            height: 56px;
+            background: #1d1d29;
+            HorizontalBox {
+                padding: { 12px; }
+                spacing: 10px;
+
+                Text {
+                    text: "tokiorush";
+                    font-size: 21px;
+                    font-weight: 700;
+                    color: #7dd3fc;
+                    vertical-alignment: TextVerticalAlignment.center;
+                }
+                Text {
+                    text: "v0.2 · SLURM vía SSH";
+                    font-size: 11px;
+                    color: #8b8ba0;
+                    vertical-alignment: TextVerticalAlignment.center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+
+                // pastilla VPN
+                Rectangle {
+                    width: 150px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: root.vpn-on ? #14532d : #33333f;
+                    Text {
+                        height: 100%;
+                        text: root.vpn-on ? "● VPN activa" : "○ VPN apagada";
+                        font-size: 12px;
+                        color: root.vpn-on ? #4ade80 : #a1a1aa;
+                        horizontal-alignment: TextHorizontalAlignment.center;
+                        vertical-alignment: TextVerticalAlignment.center;
+                    }
+                }
+                // pastilla SSH
+                Rectangle {
+                    width: 170px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: root.ssh-on ? #1e3a5f : #33333f;
+                    HorizontalBox {
+                        padding: 0px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            height: 100%;
+                            horizontal-stretch: 1;
+                            text: root.ssh-on ? "● " + root.ssh-status-text : "○ sin conectar";
+                            font-size: 12px;
+                            color: root.ssh-on ? #7dd3fc : #a1a1aa;
+                            horizontal-alignment: TextHorizontalAlignment.center;
+                            vertical-alignment: TextVerticalAlignment.center;
+                            overflow: TextOverflow.elide;
+                        }
+                    }
+                }
+                // contadores
+                Text {
+                    text: "jobs: " + root.n-jobs + "  ·  RUN: " + root.n-running
+                        + "  ·  PD: " + root.n-pending;
+                    font-size: 13px;
+                    color: #cbd5e1;
+                    vertical-alignment: TextVerticalAlignment.center;
+                }
+            }
+        }
+
+        // ============================================================ cuerpo ===
+        HorizontalBox {
+            spacing: 0px;
+
+            // ------------------------------------------------------ sidebar --
+            Rectangle {
+                width: 320px;
+                background: #191922;
+                VerticalBox {
+                    padding: { 12px; }
+                    spacing: 12px;
+
+                    // ---- tarjeta VPN ----
+                    Rectangle {
+                        background: #1d1d29;
+                        border-radius: 10px;
+                        VerticalBox {
+                            padding: { 12px; }
+                            spacing: 8px;
+
+                            Text {
+                                text: "VPN · openfortivpn";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #e6e6ec;
+                            }
+                            Text {
+                                text: root.vpn-status-text;
+                                font-size: 12px;
+                                color: root.vpn-on ? #4ade80 : #facc15;
+                            }
+                            LineEdit {
+                                placeholder-text: "password de sudo";
+                                text <=> root.vpn-pass;
+                                enabled: !root.vpn-on;
+                                input-type: InputType.password;
+                                accepted => {
+                                    if (!root.vpn-on) {
+                                        root.connect-vpn(root.vpn-pass);
+                                    }
+                                }
+                            }
+                            HorizontalBox {
+                                spacing: 8px;
+                                Button {
+                                    text: "Conectar";
+                                    enabled: !root.vpn-on;
+                                    horizontal-stretch: 1;
+                                    clicked => {
+                                        root.connect-vpn(root.vpn-pass);
+                                    }
+                                }
+                                Button {
+                                    text: "Desconectar";
+                                    enabled: root.vpn-on;
+                                    horizontal-stretch: 1;
+                                    clicked => { root.disconnect-vpn(); }
+                                }
+                            }
+                            Text {
+                                text: root.vpn-log;
+                                font-size: 10px;
+                                color: #9ca3af;
+                                wrap: TextWrap.word-wrap;
+                                height: 52px;
+                                vertical-alignment: TextVerticalAlignment.top;
+                            }
+                        }
+                    }
+
+                    // ---- tarjeta cluster ----
+                    Rectangle {
+                        background: #1d1d29;
+                        border-radius: 10px;
+                        VerticalBox {
+                            padding: { 12px; }
+                            spacing: 8px;
+
+                            Text {
+                                text: "Cluster SLURM";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #e6e6ec;
+                            }
+                            Text {
+                                text: root.ssh-on ? "● " + root.ssh-status-text : "○ sin conectar";
+                                font-size: 12px;
+                                color: root.ssh-on ? #7dd3fc : #a1a1aa;
+                                overflow: TextOverflow.elide;
+                            }
+                            LineEdit {
+                                placeholder-text: "usuario@host[:puerto]";
+                                text <=> root.address-input;
+                                accepted => {
+                                    root.connect-cluster(root.address-input, root.key-input);
+                                }
+                            }
+                            LineEdit {
+                                placeholder-text: "~/.ssh/id_ed25519";
+                                text <=> root.key-input;
+                            }
+                            Button {
+                                text: "Conectar al cluster";
+                                clicked => {
+                                    root.connect-cluster(root.address-input, root.key-input);
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- tarjeta opciones ----
+                    Rectangle {
+                        background: #1d1d29;
+                        border-radius: 10px;
+                        VerticalBox {
+                            padding: { 12px; }
+                            spacing: 6px;
+
+                            Text {
+                                text: "Opciones";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: #e6e6ec;
+                            }
+                            CheckBox {
+                                text: "auto-refresh (cada 3s)";
+                                checked <=> root.auto-on;
+                            }
+                            CheckBox {
+                                text: "solo mis jobs";
+                                checked <=> root.mine-on;
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    Text {
+                        text: "SSH puro con russh — sin OpenSSH local";
+                        font-size: 10px;
+                        color: #6b7280;
+                        wrap: TextWrap.word-wrap;
+                    }
+                }
+            }
+
+            // --------------------------------------------------- área principal
+            VerticalBox {
+                padding: { 10px; }
+                spacing: 8px;
+
+                // barra de filtros + acciones
+                HorizontalBox {
+                    spacing: 8px;
+
+                    LineEdit {
+                        placeholder-text: "filtrar por job, nombre, usuario o partición…";
+                        horizontal-stretch: 1;
+                        text <=> root.filter-input;
+                    }
+                    Button {
+                        text: "⟳ Refrescar";
+                        clicked => { root.refresh-now(); }
+                    }
+                    Button {
+                        text: "Job de prueba";
+                        clicked => { root.submit-smoke(); }
+                    }
+                    Button {
+                        text: "Cancelar selección";
+                        enabled: root.has-selection;
+                        clicked => { root.cancel-job(root.selected-index); }
+                    }
+                }
+
+                // pestañas (TabWidget builtin + Tab)
+                TabWidget {
+                    current-index: 0;
+                    vertical-stretch: 1;
+
+                    Tab {
+                        title: "Jobs";
+
+                        VerticalBox {
+                            spacing: 0px;
+
+                            // encabezado de columnas
+                            Rectangle {
+                                height: 28px;
+                                background: #1d1d29;
+                                HorizontalBox {
+                                    padding: 0px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text { text: "JOBID"; width: 80px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "ST"; width: 60px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "TIME"; width: 90px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "PARTITION"; width: 110px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "NAME"; width: 190px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "USER"; width: 110px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "NODES"; width: 55px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "NODELIST / REASON"; horizontal-stretch: 1; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for job[i] in root.jobs : Rectangle {
+                                    height: 30px;
+                                    background: i == root.selected-index
+                                        ? #2b2b45
+                                        : (Math.mod(i, 2) == 0 ? #14141b : #191924);
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 0px;
+
+                                        Text { text: job.id; width: 80px; font-size: 12px; color: #e6e6ec; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                        Text {
+                                            text: job.state;
+                                            width: 60px;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            vertical-alignment: TextVerticalAlignment.center;
+                                            color: job.state == "RUNNING" ? #4ade80
+                                                : (job.state == "PENDING" ? #facc15
+                                                : (job.state == "COMPLETING" ? #22d3ee : #a1a1aa));
+                                        }
+                                        Text { text: job.time; width: 90px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; }
+                                        Text { text: job.partition; width: 110px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                        Text { text: job.name; width: 190px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                        Text { text: job.user; width: 110px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                        Text { text: job.nodes; width: 55px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; }
+                                        Text {
+                                            text: job.reason != "" ? job.nodelist + "  (" + job.reason + ")" : job.nodelist;
+                                            horizontal-stretch: 1;
+                                            font-size: 12px;
+                                            vertical-alignment: TextVerticalAlignment.center;
+                                            overflow: TextOverflow.elide;
+                                            color: job.reason != "" ? #f87171 : #cbd5e1;
+                                        }
+                                    }
+                                    TouchArea {
+                                        clicked => { root.row-clicked(i); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Tab {
+                        title: "Particiones";
+
+                        VerticalBox {
+                            spacing: 0px;
+
+                            Rectangle {
+                                height: 28px;
+                                background: #1d1d29;
+                                HorizontalBox {
+                                    padding: 0px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text { text: "PARTITION"; width: 130px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "AVAIL"; width: 80px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "TIMELIMIT"; width: 110px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "NODES"; width: 60px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "STATE"; width: 100px; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                    Text { text: "NODELIST"; horizontal-stretch: 1; font-size: 11px; color: #8b8ba0; font-weight: 700; vertical-alignment: TextVerticalAlignment.center; }
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for p[i] in root.parts : Rectangle {
+                                    height: 30px;
+                                    background: Math.mod(i, 2) == 0 ? #14141b : #191924;
+                                    HorizontalBox {
+                                        padding: 0px;
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 0px;
+
+                                        Text { text: p.partition; width: 130px; font-size: 12px; color: #e6e6ec; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                        Text { text: p.avail; width: 80px; font-size: 12px; vertical-alignment: TextVerticalAlignment.center; color: p.avail == "up" ? #4ade80 : #facc15; }
+                                        Text { text: p.timelimit; width: 110px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; }
+                                        Text { text: p.nodes; width: 60px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; }
+                                        Text { text: p.state; width: 100px; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; }
+                                        Text { text: p.nodelist; horizontal-stretch: 1; font-size: 12px; color: #cbd5e1; vertical-alignment: TextVerticalAlignment.center; overflow: TextOverflow.elide; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ======================================================= barra estado ===
+        Rectangle {
+            height: 28px;
+            background: #1d1d29;
+            HorizontalBox {
+                padding: 0px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+
+                Text {
+                    text: root.info-text;
+                    horizontal-stretch: 1;
+                    font-size: 12px;
+                    color: #cbd5e1;
+                    vertical-alignment: TextVerticalAlignment.center;
+                    overflow: TextOverflow.elide;
+                }
+                Text {
+                    text: root.age-text;
+                    font-size: 11px;
+                    color: #8b8ba0;
+                    vertical-alignment: TextVerticalAlignment.center;
+                }
+            }
+        }
+    }
+}

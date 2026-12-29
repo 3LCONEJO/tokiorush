@@ -1,11 +1,11 @@
 // Sesión SSH (russh) + worker con reconexión automática para el dashboard.
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::*;
-use tokio::sync::mpsc;
 
 // ---------------------------------------------------------------- modelos --
 
@@ -36,7 +36,10 @@ pub struct PartRow {
 pub struct Snapshot {
     pub jobs: Vec<Job>,
     pub parts: Vec<PartRow>,
+    // reserva para medir latencia de muestreo en v0.3
+    #[allow(dead_code)]
     pub ms: u128,
+    #[allow(dead_code)]
     pub fetched_at: Instant,
 }
 
@@ -64,8 +67,14 @@ pub enum UiMsg {
 
 pub enum Cmd {
     Refresh,
+    Connect(ConnCfg),
+    // desconexión/quit desde la GUI llegan por cierre de ventana; se dejan
+    // por compatibilidad con el worker
+    #[allow(dead_code)]
+    Disconnect,
     Cancel(String),
     SubmitSmoke(u32),
+    #[allow(dead_code)]
     Quit,
 }
 
@@ -224,88 +233,123 @@ fn parse_part(line: &str) -> Option<PartRow> {
 // ------------------------------------------------------------------ worker --
 
 pub struct Worker {
-    cfg: ConnCfg,
+    cfg: Option<ConnCfg>,
     ssh: Option<Ssh>,
-    ui: mpsc::UnboundedSender<UiMsg>,
+    ui: mpsc::Sender<UiMsg>,
 }
 
 impl Worker {
-    pub fn new(cfg: ConnCfg, ui: mpsc::UnboundedSender<UiMsg>) -> Worker {
+    pub fn new(ui: mpsc::Sender<UiMsg>) -> Worker {
         Worker {
-            cfg,
+            cfg: None,
             ssh: None,
             ui,
         }
     }
 
-    pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                Cmd::Quit => break,
-                Cmd::Refresh => match self.refresh().await {
-                    Ok(snap) => {
-                        let _ = self.ui.send(UiMsg::Data(snap));
+    pub async fn run(mut self, rx: mpsc::Receiver<Cmd>) {
+        loop {
+            let mut quit = false;
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Cmd::Quit => {
+                        quit = true;
+                        break;
                     }
-                    Err(e) => {
-                        let _ = self.ui.send(UiMsg::Error(e));
+                    Cmd::Connect(cfg) => {
+                        self.notify(format!("conectando a {}...", cfg.target()));
+                        self.cfg = Some(cfg);
+                        self.ssh = None;
+                        // primer muestreo inmediato: sin esto la GUI nunca
+                        // sabría que conectó (el refresh periódico arranca
+                        // sólo tras el primer Data)
+                        match self.refresh().await {
+                            Ok(snap) => {
+                                let _ = self.ui.send(UiMsg::Data(snap));
+                            }
+                            Err(e) => {
+                                let _ = self.ui.send(UiMsg::Error(e));
+                            }
+                        }
                     }
-                },
-                Cmd::Cancel(id) => {
-                    let res = match self.session().await {
-                        Ok(ssh) => ssh.cancel(&id).await.map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
-                    };
-                    match res {
-                        Ok(msg) => {
-                            let _ = self.ui.send(UiMsg::Status(msg));
+                    Cmd::Disconnect => {
+                        self.ssh = None;
+                        self.notify(String::from("desconectado"));
+                    }
+                    Cmd::Refresh => match self.refresh().await {
+                        Ok(snap) => {
+                            let _ = self.ui.send(UiMsg::Data(snap));
                         }
                         Err(e) => {
-                            let _ = self.ui.send(UiMsg::Error(format!("scancel: {e}")));
+                            let _ = self.ui.send(UiMsg::Error(e));
+                        }
+                    },
+                    Cmd::Cancel(id) => {
+                        let res = match self.session().await {
+                            Ok(ssh) => ssh.cancel(&id).await.map_err(|e| e.to_string()),
+                            Err(e) => Err(e),
+                        };
+                        match res {
+                            Ok(msg) => {
+                                let _ = self.ui.send(UiMsg::Status(msg));
+                            }
+                            Err(e) => {
+                                let _ = self.ui.send(UiMsg::Error(format!("scancel: {e}")));
+                            }
                         }
                     }
-                }
-                Cmd::SubmitSmoke(secs) => {
-                    let res = match self.session().await {
-                        Ok(ssh) => ssh.submit_smoke(secs).await.map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
-                    };
-                    match res {
-                        Ok(msg) => {
-                            let _ = self.ui.send(UiMsg::Status(format!("sbatch: {msg}")));
-                        }
-                        Err(e) => {
-                            let _ = self.ui.send(UiMsg::Error(format!("sbatch: {e}")));
+                    Cmd::SubmitSmoke(secs) => {
+                        let res = match self.session().await {
+                            Ok(ssh) => ssh.submit_smoke(secs).await.map_err(|e| e.to_string()),
+                            Err(e) => Err(e),
+                        };
+                        match res {
+                            Ok(msg) => {
+                                let _ = self.ui.send(UiMsg::Status(format!("sbatch: {msg}")));
+                            }
+                            Err(e) => {
+                                let _ = self.ui.send(UiMsg::Error(format!("sbatch: {e}")));
+                            }
                         }
                     }
                 }
             }
+            if quit {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
     /// Devuelve la sesión, reconectando (con reintentos) si es necesario.
     async fn session(&mut self) -> Result<&mut Ssh, String> {
-        if self.ssh.is_none() {
-            self.notify(format!("conectando a {}...", self.cfg.target()));
-            for attempt in 1..=120 {
-                match Ssh::connect(&self.cfg).await {
-                    Ok(s) => {
-                        self.ssh = Some(s);
-                        self.notify(format!("conectado a {}", self.cfg.target()));
-                        break;
+        if self.ssh.is_some() {
+            return Ok(self.ssh.as_mut().expect("sesión conectada"));
+        }
+        let cfg = self
+            .cfg
+            .clone()
+            .ok_or_else(|| String::from("sin destino configurado"))?;
+        self.notify(format!("conectando a {}...", cfg.target()));
+        for attempt in 1..=120 {
+            match Ssh::connect(&cfg).await {
+                Ok(s) => {
+                    self.ssh = Some(s);
+                    self.notify(format!("conectado a {}", cfg.target()));
+                    return Ok(self.ssh.as_mut().expect("sesión conectada"));
+                }
+                Err(e) => {
+                    if attempt == 120 {
+                        return Err(format!("no se pudo conectar: {e}"));
                     }
-                    Err(e) => {
-                        if attempt == 120 {
-                            return Err(format!("no se pudo conectar: {e}"));
-                        }
-                        if attempt % 5 == 0 || attempt == 1 {
-                            self.notify(format!("sigue intentando conectar ({e})"));
-                        }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    if attempt % 5 == 0 || attempt == 1 {
+                        self.notify(format!("sigue intentando conectar ({e})"));
                     }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
-        Ok(self.ssh.as_mut().expect("sesión conectada"))
+        unreachable!()
     }
 
     async fn refresh(&mut self) -> Result<Snapshot, String> {
@@ -341,5 +385,76 @@ impl Worker {
 
     fn notify(&self, msg: String) {
         let _ = self.ui.send(UiMsg::Status(msg));
+    }
+}
+
+// --------------------------------------------------------------- tests --
+//
+// Smoke test contra un cluster real: se ejecuta con
+//   TOKIORUSH_TEST_TARGET="usuario@host" cargo test -- --ignored
+// El target viene del entorno para no dejar datos del cluster en el repo.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requiere cluster real vía TOKIORUSH_TEST_TARGET"]
+    fn worker_conecta_y_muestra_jobs() {
+        let target =
+            std::env::var("TOKIORUSH_TEST_TARGET").expect("define TOKIORUSH_TEST_TARGET=usuario@host");
+        // usuario@host[:puerto]
+        let (userhost, port) = match target.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().expect("puerto inválido")),
+            None => (target.as_str(), 22),
+        };
+        let (user, host) = match userhost.split_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => (String::new(), userhost.to_string()),
+        };
+        let key = std::env::var("TOKIORUSH_TEST_KEY")
+            .unwrap_or_else(|_| String::from("~/.ssh/id_ed25519"));
+        let cfg = ConnCfg {
+            host,
+            port,
+            user,
+            key: crate::expand_tilde(&key),
+        };
+
+        // el worker necesita su propio runtime tokio (igual que main.rs)
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (ui_tx, ui_rx) = mpsc::channel::<UiMsg>();
+        std::thread::Builder::new()
+            .name("worker-test".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(Worker::new(ui_tx).run(cmd_rx));
+            })
+            .unwrap();
+
+        let _ = cmd_tx.send(Cmd::Connect(cfg));
+        // el worker solo muestrea cuando llega Refresh (igual que el timer de la GUI)
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = cmd_tx.send(Cmd::Refresh);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut got_data = false;
+        while Instant::now() < deadline {
+            match ui_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(UiMsg::Data(snap)) => {
+                    assert!(!snap.parts.is_empty(), "sinfo sin particiones");
+                    println!("jobs={} partes={}", snap.jobs.len(), snap.parts.len());
+                    got_data = true;
+                    break;
+                }
+                Ok(UiMsg::Error(e)) => panic!("error del worker: {e}"),
+                Ok(UiMsg::Status(s)) => println!("[status] {s}"),
+                Err(_) => continue,
+            }
+        }
+        assert!(got_data, "no llegó UiMsg::Data en 60 s");
     }
 }
